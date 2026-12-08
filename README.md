@@ -61,6 +61,23 @@ ls -l /dev/dri/renderD128
 
 ## Usage
 
+### Option A: Build & Install AppImage via Shelly (CachyOS)
+
+```bash
+cd feathercap
+chmod +x build_appimage.sh
+./build_appimage.sh
+shelly install appimage ./FeatherCap-x86_64.AppImage
+```
+
+Launch from your KDE Plasma Application Launcher (**FeatherCap**) or via CLI:
+
+```bash
+shelly run FeatherCap-x86_64
+```
+
+### Option B: Run Directly from Source
+
 ```bash
 cd feathercap
 chmod +x feathercap.py

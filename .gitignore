@@ -4,6 +4,8 @@ __pycache__/
 *.so
 .venv/
 venv/
+build/
+*.AppImage
 *.mp4
 *.m4a
 *.mkv
