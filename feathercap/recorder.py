@@ -1,18 +1,22 @@
-"""Zero-lag Intel VA-API hardware video recorder and MP4 muxer."""
+"""Zero-lag Intel VA-API hardware video recorder and recording-only overlay compositor."""
 
 from __future__ import annotations
 
+import math
 import os
 import shutil
 import signal
 import subprocess
 import tempfile
+import threading
+import time
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import FrozenSet, List, Optional, Set, Tuple
 
 from .audio import IsolatedAudioCapture
 from .config import DEFAULT_VAAPI_DEVICE, OUTPUT_DIR
+from .overlay import KeyboardFrameRenderer
 from .windows import WindowInfo
 
 
@@ -37,8 +41,36 @@ def _notify(summary: str, body: str = "") -> None:
         )
 
 
+def _probe_video_info(video_path: Path) -> Tuple[int, int, float]:
+    """Return (width, height, duration_sec) for a recorded MP4."""
+    res = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height:format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(video_path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+    w = int(lines[0]) if len(lines) > 0 and lines[0].isdigit() else 1920
+    h = int(lines[1]) if len(lines) > 1 and lines[1].isdigit() else 1080
+    try:
+        dur = float(lines[2]) if len(lines) > 2 else 1.0
+    except ValueError:
+        dur = 1.0
+    return w, h, max(0.1, dur)
+
+
 class HardwareRecorder:
-    """Manages GPU-accelerated VA-API video capture + isolated window audio."""
+    """Manages GPU-accelerated VA-API video capture, isolated audio, and overlay compositing."""
 
     def __init__(
         self,
@@ -46,33 +78,46 @@ class HardwareRecorder:
         fps: int = 60,
         qp: int = 24,
         scale_mode: str = "native",
+        include_keyboard: bool = True,
         output_dir: Path = OUTPUT_DIR,
     ) -> None:
         self.window = window
         self.fps = fps
         self.qp = qp
         self.scale_mode = scale_mode
+        self.include_keyboard = include_keyboard
         self.output_dir = output_dir
 
         self._is_recording = False
+        self._start_mono = 0.0
+        self._lock = threading.Lock()
+        self._key_timeline: List[Tuple[float, FrozenSet[int]]] = []
         self._temp_dir: Optional[tempfile.TemporaryDirectory[str]] = None
         self._video_proc: Optional[subprocess.Popen[bytes]] = None
         self._audio_capture: Optional[IsolatedAudioCapture] = None
         self._video_tmp: Optional[Path] = None
         self._audio_tmp: Optional[Path] = None
         self._final_path: Optional[Path] = None
+        self.audio_streams: List[int] = []
 
     @property
     def is_recording(self) -> bool:
         return self._is_recording
 
-    def toggle(self) -> bool:
-        """Toggle recording state. Returns new recording state."""
-        if self._is_recording:
-            self.stop()
-            return False
-        self.start()
-        return True
+    @property
+    def elapsed_seconds(self) -> float:
+        if not self._is_recording:
+            return 0.0
+        return max(0.0, time.monotonic() - self._start_mono)
+
+    def record_key_state(self, pressed: Set[int]) -> None:
+        """Record timestamped key state for post-capture overlay compositing."""
+        if not self._is_recording:
+            return
+        t = max(0.0, time.monotonic() - self._start_mono)
+        snap = frozenset(pressed)
+        with self._lock:
+            self._key_timeline.append((t, snap))
 
     def start(self) -> None:
         """Start hardware video encoding and isolated window audio capture."""
@@ -88,6 +133,10 @@ class HardwareRecorder:
         self._video_tmp = tmp_path / "video.mp4"
         self._audio_tmp = tmp_path / "audio.m4a"
 
+        with self._lock:
+            self._key_timeline = [(0.0, frozenset())]
+        self._start_mono = time.monotonic()
+
         # 1. Start per-window isolated audio capture
         self._audio_capture = IsolatedAudioCapture(
             pid=self.window.pid,
@@ -95,6 +144,7 @@ class HardwareRecorder:
             output_m4a=self._audio_tmp,
         )
         audio_ok = self._audio_capture.start()
+        self.audio_streams = list(self._audio_capture.active_streams)
 
         # 2. Start zero-lag VA-API video capture
         if shutil.which("gpu-screen-recorder"):
@@ -122,7 +172,6 @@ class HardwareRecorder:
                 str(self._video_tmp),
             ]
         else:
-            # Fallback: ffmpeg x11grab + h264_vaapi on /dev/dri/renderD128
             display = os.environ.get("DISPLAY", ":0")
             w = self.window.width - (self.window.width % 2)
             h = self.window.height - (self.window.height % 2)
@@ -166,7 +215,7 @@ class HardwareRecorder:
         self._is_recording = True
 
         audio_msg = (
-            f"Isolated audio stream(s): {self._audio_capture.active_streams}"
+            f"Isolated audio stream(s): {self.audio_streams}"
             if audio_ok
             else "No active audio stream for PID yet (video only)"
         )
@@ -175,7 +224,7 @@ class HardwareRecorder:
         _notify("Recording Started", f"{self.window.title}\n{audio_msg}")
 
     def stop(self) -> Optional[Path]:
-        """Stop recording, finalize MP4, and mux isolated audio."""
+        """Stop recording, composite 60% keyboard (if enabled), and mux isolated audio."""
         if not self._is_recording:
             return None
 
@@ -201,33 +250,10 @@ class HardwareRecorder:
                 and self._audio_tmp.exists()
                 and self._audio_tmp.stat().st_size > 1024
             )
-            if has_audio:
-                mux_cmd = [
-                    "ffmpeg",
-                    "-y",
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-i",
-                    str(self._video_tmp),
-                    "-i",
-                    str(self._audio_tmp),
-                    "-c",
-                    "copy",
-                    "-shortest",
-                    "-movflags",
-                    "+faststart",
-                    str(self._final_path),
-                ]
-                res = subprocess.run(mux_cmd, capture_output=True)
-                if res.returncode == 0 and self._final_path.exists():
-                    saved_path = self._final_path
-                else:
-                    shutil.move(str(self._video_tmp), str(self._final_path))
-                    saved_path = self._final_path
-            else:
-                shutil.move(str(self._video_tmp), str(self._final_path))
-                saved_path = self._final_path
+            if self.include_keyboard:
+                saved_path = self._composite_keyboard_vaapi(has_audio)
+            if saved_path is None:
+                saved_path = self._mux_direct(has_audio)
 
         if self._temp_dir is not None:
             self._temp_dir.cleanup()
@@ -237,3 +263,108 @@ class HardwareRecorder:
             print(f"[FeatherCap] Saved recording -> {saved_path}")
             _notify("Recording Saved", str(saved_path))
         return saved_path
+
+    def _mux_direct(self, has_audio: bool) -> Optional[Path]:
+        assert self._video_tmp is not None and self._final_path is not None
+        if has_audio and self._audio_tmp is not None:
+            mux_cmd = [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(self._video_tmp),
+                "-i",
+                str(self._audio_tmp),
+                "-c",
+                "copy",
+                "-shortest",
+                "-movflags",
+                "+faststart",
+                str(self._final_path),
+            ]
+            res = subprocess.run(mux_cmd, capture_output=True)
+            if res.returncode == 0 and self._final_path.exists():
+                return self._final_path
+        shutil.move(str(self._video_tmp), str(self._final_path))
+        return self._final_path
+
+    def _composite_keyboard_vaapi(self, has_audio: bool) -> Optional[Path]:
+        """Composite the 60% ANSI keyboard overlay at bottom-center using VA-API."""
+        assert self._video_tmp is not None and self._final_path is not None
+        vid_w, _vid_h, dur = _probe_video_info(self._video_tmp)
+        renderer = KeyboardFrameRenderer(vid_w)
+
+        with self._lock:
+            timeline = list(self._key_timeline)
+
+        total_frames = max(1, int(math.ceil(dur * self.fps)) + 2)
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-vaapi_device",
+            DEFAULT_VAAPI_DEVICE,
+            "-i",
+            str(self._video_tmp),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "bgra",
+            "-s",
+            f"{renderer.width}x{renderer.height}",
+            "-r",
+            str(self.fps),
+            "-i",
+            "pipe:0",
+        ]
+        if has_audio and self._audio_tmp is not None:
+            cmd.extend(["-i", str(self._audio_tmp)])
+
+        cmd.extend(
+            [
+                "-filter_complex",
+                "[0:v][1:v]overlay=(W-w)/2:H-h-14:shortest=1,format=nv12,hwupload",
+                "-c:v",
+                "h264_vaapi",
+                "-rc_mode",
+                "CQP",
+                "-qp",
+                str(self.qp),
+                "-bf",
+                "0",
+            ]
+        )
+        if has_audio:
+            cmd.extend(["-map", "2:a", "-c:a", "copy", "-shortest"])
+
+        cmd.extend(["-movflags", "+faststart", str(self._final_path)])
+
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        assert proc.stdin is not None
+
+        tl_idx = 0
+        tl_len = len(timeline)
+        current_keys: FrozenSet[int] = frozenset()
+        try:
+            for frame_idx in range(total_frames):
+                t = frame_idx / float(self.fps)
+                while tl_idx < tl_len and timeline[tl_idx][0] <= t:
+                    current_keys = timeline[tl_idx][1]
+                    tl_idx += 1
+                proc.stdin.write(renderer.render_bgra(current_keys))
+        except BrokenPipeError:
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+        proc.wait()
+        if proc.returncode == 0 and self._final_path.exists():
+            return self._final_path
+        return None
