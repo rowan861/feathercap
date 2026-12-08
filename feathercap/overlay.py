@@ -164,7 +164,7 @@ class KeyboardOverlayWindow(Gtk.Window):
         self.add(self._drawing)
 
         self.connect("realize", self._on_realize)
-        self.connect("map-event", self._on_map)
+        self.connect("map", self._on_map)
 
     def _on_realize(self, *_args: object) -> None:
         # Make window 100% click-through
@@ -176,10 +176,8 @@ class KeyboardOverlayWindow(Gtk.Window):
             gdk_win.input_shape_combine_region(empty_region, 0, 0)
         self.move(self._overlay_x, self._overlay_y)
 
-    def _on_map(self, *_args: object) -> bool:
-        # On KDE Plasma Wayland, pin and position via KWin Scripting
-        GLib.idle_add(
-            position_overlay_kwin,
+    def _pin_to_bottom_center(self) -> bool:
+        position_overlay_kwin(
             OVERLAY_TITLE,
             self._overlay_x,
             self._overlay_y,
@@ -187,6 +185,12 @@ class KeyboardOverlayWindow(Gtk.Window):
             self._overlay_h,
         )
         return False
+
+    def _on_map(self, *_args: object) -> None:
+        # On KDE Plasma Wayland, wait briefly for KWin to register the xdg_toplevel,
+        # then pin above and position at bottom-center of the target window.
+        GLib.timeout_add(120, self._pin_to_bottom_center)
+        GLib.timeout_add(400, self._pin_to_bottom_center)
 
     def update_pressed_keys(self, pressed: Set[int]) -> None:
         """Thread-safe update of pressed evdev keycodes."""
