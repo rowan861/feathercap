@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.venv/
+venv/
+*.mp4
+*.m4a
+*.mkv
+.DS_Store
