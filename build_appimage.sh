@@ -50,7 +50,7 @@ Icon=feathercap
 Categories=AudioVideo;Recorder;
 Terminal=false
 StartupNotify=true
-X-AppImage-Version=1.0.0
+X-AppImage-Version=1.1.0
 EOF
 cp "$APPDIR/feathercap.desktop" "$APPDIR/usr/share/applications/feathercap.desktop"
 

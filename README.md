@@ -7,6 +7,7 @@ A lightweight, near-zero-overhead GPU-accelerated game recorder for **Arch / Cac
 - **Instant Window Picker**: Launches a minimal dark-themed window picker (using KWin Scripting on KDE Plasma Wayland/X11, `hyprctl` on Hyprland, or `wmctrl` on X11) to select the exact game window and capture strictly its bounds.
 - **Per-Window Isolated Audio**: Walks `/proc` to match the selected window's PID tree (including Wine/Proton child processes) and captures **only** its PipeWire/PulseAudio stream via `pactl` + `parec --monitor-stream` — muting Discord, browsers, and desktop notifications from your recording.
 - **Zero-Lag Intel VA-API Encoding**: Uses `gpu-screen-recorder` (KMS/DRM zero-copy + `h264_vaapi` on `/dev/dri/renderD128` with CQP rate control, 60 FPS, and 0 B-frames) or `ffmpeg` `h264_vaapi` fallback so CPU usage stays under 5%.
+- **YouTube Live Streaming**: Switch Mode to **YouTube Live**, paste your YouTube stream key (saved securely with `0600` permissions in `~/.config/feathercap/config.json`), pick a CBR bitrate (`2500`–`9000` kbps), and stream directly via VA-API FLV + isolated per-window audio (`-c:v copy`).
 - **Transparent 60% Mechanical Keyboard Overlay**:
   - Anchored to the bottom-center of the selected game window.
   - Click-through, borderless, always-on-top GTK3 + Cairo RGBA overlay.
