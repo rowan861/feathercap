@@ -41,6 +41,28 @@ def _notify(summary: str, body: str = "") -> None:
         )
 
 
+def _probe_duration(media_path: Path) -> float:
+    """Return media duration in seconds via ffprobe."""
+    res = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(media_path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    try:
+        return max(0.0, float(res.stdout.strip()))
+    except ValueError:
+        return 0.0
+
+
 def _probe_video_info(video_path: Path) -> Tuple[int, int, float]:
     """Return (width, height, duration_sec) for a recorded MP4."""
     res = subprocess.run(
@@ -133,21 +155,9 @@ class HardwareRecorder:
         self._video_tmp = tmp_path / "video.mp4"
         self._audio_tmp = tmp_path / "audio.m4a"
 
-        with self._lock:
-            self._key_timeline = [(0.0, frozenset())]
-        self._start_mono = time.monotonic()
-
-        # 1. Start per-window isolated audio capture
-        self._audio_capture = IsolatedAudioCapture(
-            pid=self.window.pid,
-            app_class=self.window.app_class,
-            output_m4a=self._audio_tmp,
-        )
-        audio_ok = self._audio_capture.start()
-        self.audio_streams = list(self._audio_capture.active_streams)
-
-        # 2. Start zero-lag VA-API video capture
-        if shutil.which("gpu-screen-recorder"):
+        # 1. Start zero-lag VA-API video capture first so KMS/VA-API init doesn't offset audio
+        use_gsr = bool(shutil.which("gpu-screen-recorder"))
+        if use_gsr:
             cmd = [
                 "gpu-screen-recorder",
                 "-w",
@@ -212,6 +222,36 @@ class HardwareRecorder:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
         )
+
+        # Wait briefly for gpu-screen-recorder KMS server handshake while draining stderr
+        if use_gsr and self._video_proc.stderr is not None:
+            ready = threading.Event()
+            stderr_pipe = self._video_proc.stderr
+
+            def _drain_gsr_stderr() -> None:
+                try:
+                    for raw_line in iter(stderr_pipe.readline, b""):
+                        line = raw_line.decode("utf-8", errors="ignore")
+                        if "using socketpair" in line or "update fps" in line:
+                            ready.set()
+                except OSError:
+                    pass
+
+            threading.Thread(target=_drain_gsr_stderr, daemon=True).start()
+            ready.wait(timeout=1.5)
+
+        # 2. Start per-window isolated audio capture + key timeline synced to video start
+        with self._lock:
+            self._key_timeline = [(0.0, frozenset())]
+        self._start_mono = time.monotonic()
+
+        self._audio_capture = IsolatedAudioCapture(
+            pid=self.window.pid,
+            app_class=self.window.app_class,
+            output_m4a=self._audio_tmp,
+        )
+        audio_ok = self._audio_capture.start()
+        self.audio_streams = list(self._audio_capture.active_streams)
         self._is_recording = True
 
         audio_msg = (
@@ -264,9 +304,21 @@ class HardwareRecorder:
             _notify("Recording Saved", str(saved_path))
         return saved_path
 
+    def _audio_input_args(self, video_dur: float) -> List[str]:
+        """Return ffmpeg input args for audio aligned to video duration."""
+        assert self._audio_tmp is not None
+        audio_dur = _probe_duration(self._audio_tmp)
+        diff = audio_dur - video_dur
+        if diff > 0.05:
+            return ["-ss", f"{diff:.3f}", "-i", str(self._audio_tmp)]
+        if diff < -0.05:
+            return ["-itsoffset", f"{-diff:.3f}", "-i", str(self._audio_tmp)]
+        return ["-i", str(self._audio_tmp)]
+
     def _mux_direct(self, has_audio: bool) -> Optional[Path]:
         assert self._video_tmp is not None and self._final_path is not None
         if has_audio and self._audio_tmp is not None:
+            video_dur = _probe_duration(self._video_tmp)
             mux_cmd = [
                 "ffmpeg",
                 "-y",
@@ -275,8 +327,7 @@ class HardwareRecorder:
                 "error",
                 "-i",
                 str(self._video_tmp),
-                "-i",
-                str(self._audio_tmp),
+                *self._audio_input_args(video_dur),
                 "-c",
                 "copy",
                 "-shortest",
@@ -322,7 +373,7 @@ class HardwareRecorder:
             "pipe:0",
         ]
         if has_audio and self._audio_tmp is not None:
-            cmd.extend(["-i", str(self._audio_tmp)])
+            cmd.extend(self._audio_input_args(dur))
 
         cmd.extend(
             [
